@@ -1,0 +1,144 @@
+name: Raquet bottle
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build and qualify a candidate, or verify the published tap
+        type: choice
+        required: true
+        options: [candidate, public-install]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FORMULA: bratish/tap/raquet
+  BOTTLE_ROOT: https://github.com/bratish/raquet/releases/download/v0.2.0
+  HOMEBREW_NO_ANALYTICS: "1"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  RAQUET_CLIPBOARD: "off"
+
+jobs:
+  build:
+    if: inputs.mode == 'candidate'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Build the tagged source and check the installed payload
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew tap bratish/tap
+          tap=$(brew --repo bratish/tap)
+          test "$(git -C "$tap" rev-parse HEAD)" = "$GITHUB_SHA"
+          if brew command trust >/dev/null 2>&1; then brew trust --formula "$FORMULA"; fi
+          brew install --build-bottle "$FORMULA"
+          brew test "$FORMULA"
+          # Re-review compiler notices if the builder changes.
+          "$(brew --prefix rust)/bin/rustc" --version | grep '^rustc 1\.100\.1 '
+          prefix=$(brew --prefix "$FORMULA")
+          test "$(lipo -archs "$prefix/bin/raquet")" = arm64
+          codesign --verify --strict "$prefix/bin/raquet"
+          otool -L "$prefix/bin/raquet" | awk 'NR > 1 { if ($1 !~ /^\/(usr\/lib\/|System\/Library\/)/) bad=1 } END { exit (NR < 2 || bad) }'
+          mkdir "$RUNNER_TEMP/source"
+          curl -fsSL "$BOTTLE_ROOT/raquet-0.2.0-source.tar.gz" -o "$RUNNER_TEMP/source.tgz"
+          echo "c2c53672ee267ab2520467ddd2e79e026abecf65db9aade2b0e3da05f66ad8a8  $RUNNER_TEMP/source.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/source.tgz" --strip-components=1 -C "$RUNNER_TEMP/source"
+          diff -r "$RUNNER_TEMP/source/third-party" "$prefix/share/doc/raquet/third-party"
+          cmp "$RUNNER_TEMP/source/LICENSE" "$prefix/share/doc/raquet/LICENSE"
+          cmp "$RUNNER_TEMP/source/docs/raquet.1" "$prefix/share/man/man1/raquet.1"
+          cd "$RUNNER_TEMP/source"
+          RAQUET_TEST_BINARY="$prefix/bin/raquet" cargo test --locked --test terminal_lifecycle
+      - name: Generate the bottle, public filename and matching formula
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/bottling" "$RUNNER_TEMP/candidate"
+          cd "$RUNNER_TEMP/bottling"
+          brew bottle --json --no-rebuild --root-url="$BOTTLE_ROOT" "$FORMULA"
+          meta=( *.json )
+          test "${#meta[@]}" = 1
+          tag='.["bratish/tap/raquet"].bottle.tags.arm64_sequoia'
+          local_name=$(jq -er "$tag.local_filename" "${meta[0]}")
+          asset=$(jq -er "$tag.filename" "${meta[0]}")
+          test "$asset" = 'raquet-0.2.0.arm64_sequoia.bottle.tar.gz'
+          echo "$(jq -er "$tag.sha256" "${meta[0]}")  $local_name" | shasum -a 256 -c -
+          brew bottle --merge --write --no-commit "${meta[0]}"
+          cp "$(brew --repo bratish/tap)/Formula/raquet.rb" "$RUNNER_TEMP/candidate/"
+          cp "$local_name" "$RUNNER_TEMP/candidate/$asset"
+          cp "${meta[0]}" "$RUNNER_TEMP/candidate/metadata.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raquet-bottle-candidate
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          retention-days: 7
+
+  install:
+    needs: build
+    if: >-
+      always() && !cancelled() &&
+      (needs.build.result == 'success' || inputs.mode == 'public-install')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - if: inputs.mode == 'candidate'
+        uses: actions/download-artifact@v4
+        with:
+          name: raquet-bottle-candidate
+          path: ${{ runner.temp }}/candidate/
+      - name: Pour from an empty cache, test and uninstall
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          export HOMEBREW_CACHE="$RUNNER_TEMP/empty-brew-cache" CARGO_HOME="$RUNNER_TEMP/empty-cargo"
+          export RAQUET_DATA_DIR="$RUNNER_TEMP/isolated-data"
+          mkdir "$HOMEBREW_CACHE" "$CARGO_HOME" "$RAQUET_DATA_DIR"
+          echo sentinel > "$RAQUET_DATA_DIR/keep"
+          if test "$MODE" = candidate; then
+            brew tap bratish/tap
+            tap=$(brew --repo bratish/tap)
+            test "$(git -C "$tap" rev-parse HEAD)" = "$GITHUB_SHA"
+            # Serve only the candidate asset. Leave the source URL and all checksums untouched.
+            port=18716
+            sed "s|^    root_url \"$BOTTLE_ROOT\"$|    root_url \"http://127.0.0.1:$port\"|" \
+              "$RUNNER_TEMP/candidate/raquet.rb" > "$tap/Formula/raquet.rb"
+            grep -F "root_url \"http://127.0.0.1:$port\"" "$tap/Formula/raquet.rb"
+            python3 -m http.server "$port" --bind 127.0.0.1 --directory "$RUNNER_TEMP/candidate" > "$RUNNER_TEMP/server.log" 2>&1 &
+            server=$!
+            trap 'kill "$server" 2>/dev/null || true' EXIT
+            curl -fsS --retry 10 --retry-connrefused "http://127.0.0.1:$port/metadata.json" -o /dev/null
+            # Priming a tap is not priming the bottle or registry caches.
+          fi
+          test -z "$(brew list --versions raquet 2>/dev/null || true)"
+          brew list --formula --versions | awk '$1 == "rust" || $1 ~ /^llvm(@|$)/' | sort > "$RUNNER_TEMP/tools.before"
+          brew install "$FORMULA"
+          prefix=$(brew --prefix "$FORMULA")
+          jq -e '.poured_from_bottle == true' "$prefix/INSTALL_RECEIPT.json"
+          test "$(git -C "$(brew --repo bratish/tap)" rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$("$prefix/bin/raquet" --version)" = 'raquet 0.2.0'
+          codesign --verify --strict "$prefix/bin/raquet"
+          test -s "$prefix/share/man/man1/raquet.1"
+          test -s "$prefix/share/doc/raquet/third-party/notices/NOTICES.txt"
+          brew test "$FORMULA"
+          if test "$MODE" = candidate; then
+            grep -F 'GET /raquet-0.2.0.arm64_sequoia.bottle.tar.gz HTTP' "$RUNNER_TEMP/server.log"
+          fi
+          brew list --formula --versions | awk '$1 == "rust" || $1 ~ /^llvm(@|$)/' | sort > "$RUNNER_TEMP/tools.after"
+          diff -u "$RUNNER_TEMP/tools.before" "$RUNNER_TEMP/tools.after"
+          test -z "$(find "$HOMEBREW_CACHE" -type f \( -iname '*--rust-*' -o -iname '*--llvm-*' -o -iname '*raquet-0.2.0-source.tar.gz' \) -print)"
+          test ! -e "$CARGO_HOME/registry"
+          brew uninstall "$FORMULA"
+          test ! -e "$prefix/bin/raquet"
+          test "$(cat "$RAQUET_DATA_DIR/keep")" = sentinel
