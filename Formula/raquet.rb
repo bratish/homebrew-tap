@@ -3,7 +3,7 @@ class Raquet < Formula
   homepage "https://raquet.in"
   url "https://github.com/bratish/raquet/releases/download/v0.2.0/raquet-0.2.0-source.tar.gz"
   version "0.2.0"
-  sha256 "7605d3443e9c79998a20e2bd09a6e055ad3b5ccb21548b793bf4cac2d578881f"
+  sha256 "c2c53672ee267ab2520467ddd2e79e026abecf65db9aade2b0e3da05f66ad8a8"
   license "MIT"
 
   depends_on "rust" => :build

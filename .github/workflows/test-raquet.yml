@@ -24,7 +24,7 @@ jobs:
         shell: bash
     env:
       FORMULA: bratish/tap/raquet
-      SOURCE_REV: 2f8e61ae14e3dc42fc3b631008902f9724febe12
+      SOURCE_REV: d07a20c76c5b2c7e453cb1b7d85a0fed25339e22
       HOMEBREW_NO_ANALYTICS: "1"
       RAQUET_CLIPBOARD: "off"
     steps:
