@@ -6,6 +6,11 @@ class Raquet < Formula
   sha256 "c2c53672ee267ab2520467ddd2e79e026abecf65db9aade2b0e3da05f66ad8a8"
   license "MIT"
 
+  bottle do
+    root_url "https://github.com/bratish/raquet/releases/download/v0.2.0"
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "f620a7918d4b71cb979eb5a36b1249c604723c063438b772825f67fa94cc93fa"
+  end
+
   depends_on "rust" => :build
   depends_on :macos
   depends_on arch: :arm64
