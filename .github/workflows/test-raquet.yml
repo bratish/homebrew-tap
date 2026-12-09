@@ -1,0 +1,76 @@
+name: Test Raquet on macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Source of the release archive
+        required: true
+        type: choice
+        default: rehearsal
+        options:
+          - rehearsal
+          - public-download
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      FORMULA: bratish/tap/raquet
+      SOURCE_REV: 2f8e61ae14e3dc42fc3b631008902f9724febe12
+      HOMEBREW_NO_ANALYTICS: "1"
+      RAQUET_CLIPBOARD: "off"
+    steps:
+      - name: Load the public tap at the dispatched revision
+        run: |
+          test "$(uname -m)" = arm64
+          export HOMEBREW_CACHE="$RUNNER_TEMP/brew-cache"
+          mkdir "$HOMEBREW_CACHE"
+          echo "HOMEBREW_CACHE=$HOMEBREW_CACHE" >> "$GITHUB_ENV"
+          brew tap bratish/tap
+          test "$(git -C "$(brew --repo bratish/tap)" rev-parse HEAD)" = "$GITHUB_SHA"
+          if brew command trust >/dev/null 2>&1; then
+            brew trust --formula "$FORMULA"
+          fi
+
+      - name: Get the source revision used by the formula
+        run: |
+          git init -q "$RUNNER_TEMP/raquet-src"
+          cd "$RUNNER_TEMP/raquet-src"
+          git fetch -q --depth=1 https://github.com/bratish/raquet.git "$SOURCE_REV"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+
+      - name: Cache the verified source archive for rehearsal only
+        if: inputs.mode == 'rehearsal'
+        run: |
+          cached=$(brew --cache --build-from-source "$FORMULA")
+          mkdir -p "$(dirname "$cached")"
+          test ! -e "$cached"
+          git -C "$RUNNER_TEMP/raquet-src" -c tar.umask=0022 archive \
+            --format=tar.gz --prefix=raquet-0.2.0/ -o "$cached" "$SOURCE_REV"
+          digest=$(awk -F'"' '/^  sha256 "/ {print $2}' "$(brew --repo bratish/tap)/Formula/raquet.rb")
+          test "$(shasum -a 256 "$cached" | cut -d' ' -f1)" = "$digest"
+
+      - name: Install, test and uninstall
+        run: |
+          export RAQUET_DATA_DIR="$RUNNER_TEMP/raquet-data"
+          mkdir "$RAQUET_DATA_DIR"
+          echo sentinel > "$RAQUET_DATA_DIR/keep"
+          brew install --build-from-source "$FORMULA"
+          brew test "$FORMULA"
+          prefix=$(brew --prefix "$FORMULA")
+          test -f "$prefix/share/man/man1/raquet.1"
+          test -s "$prefix/share/doc/raquet/third-party/notices/NOTICES.txt"
+          cd "$RUNNER_TEMP/raquet-src"
+          RAQUET_TEST_BINARY="$prefix/bin/raquet" cargo test --locked --test terminal_lifecycle
+          brew uninstall "$FORMULA"
+          test ! -e "$prefix/bin/raquet"
+          test "$(cat "$RAQUET_DATA_DIR/keep")" = sentinel
